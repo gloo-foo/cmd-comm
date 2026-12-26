@@ -1,10 +1,11 @@
 package command
 
-import (
-	"github.com/spf13/afero"
-)
+import gloo "github.com/gloo-foo/framework"
 
-// commSuppress1Flag suppresses column 1 (lines only in file1).
+// Option is one setting of [Comm].
+type Option = gloo.Option[Settings]
+
+// commSuppress1Flag suppresses column 1 (-1).
 type commSuppress1Flag bool
 
 const (
@@ -12,7 +13,7 @@ const (
 	CommNoSuppressColumn1 commSuppress1Flag = false
 )
 
-// commSuppress2Flag suppresses column 2 (lines only in file2).
+// commSuppress2Flag suppresses column 2 (-2).
 type commSuppress2Flag bool
 
 const (
@@ -20,7 +21,7 @@ const (
 	CommNoSuppressColumn2 commSuppress2Flag = false
 )
 
-// commSuppress3Flag suppresses column 3 (lines in both files).
+// commSuppress3Flag suppresses column 3 (-3).
 type commSuppress3Flag bool
 
 const (
@@ -28,46 +29,18 @@ const (
 	CommNoSuppressColumn3 commSuppress3Flag = false
 )
 
-// CommFs selects the filesystem comm uses to open File positional arguments,
-// so tests can supply an in-memory filesystem: CommFs(afero.NewMemMapFs()).
-// When absent, comm falls back to the OS filesystem.
-type CommFs afero.Fs
-
-// fsOrOS returns the injected filesystem, defaulting to the OS filesystem.
-func fsOrOS(fs CommFs) afero.Fs {
-	if fs == nil {
-		return afero.NewOsFs()
-	}
-	return fs
+// Settings is what the options of one [Comm] call select.
+type Settings struct {
+	isColumn1Hidden commSuppress1Flag
+	isColumn2Hidden commSuppress2Flag
+	isColumn3Hidden commSuppress3Flag
 }
 
-// flags is the option set folded from a Comm call's option values.
-type flags struct {
-	fs               CommFs
-	suppress1Enabled commSuppress1Flag
-	suppress2Enabled commSuppress2Flag
-	suppress3Enabled commSuppress3Flag
-}
+// Configure returns the settings with v in effect.
+func (v commSuppress1Flag) Configure(s Settings) Settings { s.isColumn1Hidden = v; return s }
 
-// fold partitions opts: comm's own option values are folded into the flag set,
-// and every other argument is passed through unchanged for the framework's
-// positional classifier.
-func fold(opts []any) (flags, []any) {
-	var f flags
-	rest := make([]any, 0, len(opts))
-	for _, o := range opts {
-		switch v := o.(type) {
-		case commSuppress1Flag:
-			f.suppress1Enabled = v
-		case commSuppress2Flag:
-			f.suppress2Enabled = v
-		case commSuppress3Flag:
-			f.suppress3Enabled = v
-		case CommFs:
-			f.fs = v
-		default:
-			rest = append(rest, o)
-		}
-	}
-	return f, rest
-}
+// Configure returns the settings with v in effect.
+func (v commSuppress2Flag) Configure(s Settings) Settings { s.isColumn2Hidden = v; return s }
+
+// Configure returns the settings with v in effect.
+func (v commSuppress3Flag) Configure(s Settings) Settings { s.isColumn3Hidden = v; return s }

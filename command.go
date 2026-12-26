@@ -1,228 +1,56 @@
+// Package command provides comm, which compares two sorted inputs line by line.
 package command
 
 import (
-	"bufio"
 	"bytes"
-	"context"
-	"errors"
-	"io"
 
-	"github.com/destel/rill"
 	gloo "github.com/gloo-foo/framework"
-	"github.com/spf13/afero"
+	"github.com/gloo-foo/framework/patterns"
 )
 
-// CommInput supplies the second input as raw lines, taking precedence over any
-// second positional file path.
-type CommInput [][]byte
-
-// lines is one decoded input: the sorted set of lines comm compares.
-type lines [][]byte
-
-// Comm compares two sorted line streams and emits three columns:
-//   - Column 1 (no indent): lines only in input1.
-//   - Column 2 (one tab):   lines only in input2.
-//   - Column 3 (two tabs):  lines in both.
+// Comm compares the lines of its input, which is the first file of comm, with
+// the lines of second. Both are sorted by their bytes.
 //
-// Opts:
-//   - 1st positional file/Reader: input1 (overrides the upstream stream).
-//   - 2nd positional file/Reader: input2.
-//   - CommInput: input2 as raw lines (highest precedence for input2).
-//   - CommSuppressColumn1 / 2 / 3: hide that column from output.
-//   - CommFs: filesystem used to open File positionals (defaults to the OS).
+//   - C1: A line that only the first input has is in column 1, without a tab in
+//     front. A line that only the second input has is in column 2, and a line
+//     that both have is in column 3. Equal lines are pairs, the first with the
+//     first and so on.
+//   - C2: CommSuppressColumn1 (-1), CommSuppressColumn2 (-2) and
+//     CommSuppressColumn3 (-3) leave out a column.
+//   - C3: A line has one tab in front for each column before its own that is not
+//     left out.
+//   - C4: An input that is not sorted fails with [patterns.ErrOrder], as
+//     [patterns.Align] defines it.
+//   - C5: Each line follows as soon as both inputs decide it.
 //
-// Suppression also collapses leading-tab indentation: when column 1 is
-// suppressed, columns 2 and 3 lose their leading tab; when column 2 is also
-// suppressed, column 3 loses its second tab. This matches GNU comm.
-func Comm(opts ...any) gloo.Command[[]byte, []byte] {
-	f, rest := fold(opts)
-	params := gloo.NewParameters[gloo.File, struct{}](rest...)
-	src := newSources(opts, params.Positional, fsOrOS(f.fs))
-	return gloo.FuncCommand[[]byte, []byte](func(ctx context.Context, in gloo.Stream[[]byte]) gloo.Stream[[]byte] {
-		return gloo.GenerateFrom(ctx, in, func(_ context.Context, send func([]byte) bool, sendErr func(error)) {
-			run(send, sendErr, src, in, f)
-		})
-	})
+// Use gloo.ByteFileSource for a second input that is a file.
+func Comm(second gloo.Source[[]byte], options ...Option) gloo.Command[[]byte, []byte] {
+	s := gloo.Configure(Settings{}, options...)
+	return gloo.Pipe(patterns.Align(bytes.Compare, second), patterns.FilterMap(s.render))
 }
 
-// run loads both inputs and emits the merged columns, forwarding any load error.
-func run(send func([]byte) bool, sendErr func(error), src sources, in gloo.Stream[[]byte], f flags) {
-	input1, input2, err := src.load(in)
-	if err != nil {
-		sendErr(err)
-		return
-	}
-	columnsOf(send, f).merge(input1, input2)
-}
-
-// sources resolves the two comm inputs from opts, positionals, and the upstream
-// stream. It is an immutable value built once per Comm call.
-type sources struct {
-	fs             afero.Fs
-	positionals    []any
-	explicitInput2 lines
-	hasExplicit2   bool
-}
-
-// newSources classifies the opts into the resolved input sources.
-func newSources(opts, positionals []any, fs afero.Fs) sources {
-	explicit, ok := explicitInput2(opts)
-	return sources{
-		fs:             fs,
-		positionals:    positionals,
-		explicitInput2: explicit,
-		hasExplicit2:   ok,
+// render returns the output line of a pair, and whether its column is shown.
+func (s Settings) render(p patterns.Pair[[]byte]) ([]byte, bool, error) {
+	switch {
+	case !p.HasRight:
+		return p.Left, !bool(s.isColumn1Hidden), nil
+	case !p.HasLeft:
+		return indent(p.Right, hidden(s.isColumn1Hidden)), !bool(s.isColumn2Hidden), nil
+	default:
+		return indent(p.Left, hidden(s.isColumn1Hidden), hidden(s.isColumn2Hidden)), !bool(s.isColumn3Hidden), nil
 	}
 }
 
-// explicitInput2 returns the first CommInput option, if any.
-func explicitInput2(opts []any) (lines, bool) {
-	for _, o := range opts {
-		if v, ok := o.(CommInput); ok {
-			return lines(v), true
+// hidden tells whether a column is left out.
+type hidden bool
+
+// indent puts one tab in front of line for each column that is not left out.
+func indent(line []byte, columns ...hidden) []byte {
+	var tabs []byte
+	for _, isHidden := range columns {
+		if !isHidden {
+			tabs = append(tabs, '\t')
 		}
 	}
-	return nil, false
-}
-
-// load resolves input1 then input2.
-func (s sources) load(in gloo.Stream[[]byte]) (lines, lines, error) {
-	input1, err := s.loadInput1(in)
-	if err != nil {
-		return nil, nil, err
-	}
-	input2, err := s.loadInput2()
-	if err != nil {
-		return nil, nil, err
-	}
-	return input1, input2, nil
-}
-
-// loadInput1 reads the first positional, falling back to the upstream stream.
-func (s sources) loadInput1(in gloo.Stream[[]byte]) (lines, error) {
-	if len(s.positionals) >= 1 {
-		return s.readPositional(s.positionals[0])
-	}
-	got, err := rill.ToSlice(in.Chan())
-	return lines(got), err
-}
-
-// loadInput2 prefers an explicit CommInput, else the second positional, else
-// nothing.
-func (s sources) loadInput2() (lines, error) {
-	switch {
-	case s.hasExplicit2:
-		return s.explicitInput2, nil
-	case len(s.positionals) >= 2:
-		return s.readPositional(s.positionals[1])
-	default:
-		return nil, nil
-	}
-}
-
-// readPositional decodes one positional argument into lines. The framework
-// guarantees every positional is a gloo.File path or an io.Reader (see
-// gloo.NewParameters), so those two cases are exhaustive.
-func (s sources) readPositional(positional any) (lines, error) {
-	if name, ok := positional.(gloo.File); ok {
-		return s.readFile(name)
-	}
-	return scanLines(positional.(io.Reader))
-}
-
-// readFile opens a File positional on the injected filesystem and scans it.
-func (s sources) readFile(name gloo.File) (out lines, err error) {
-	f, err := s.fs.Open(string(name))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	return scanLines(f)
-}
-
-// scanLines reads r into a slice of independently-owned line copies.
-func scanLines(r io.Reader) (lines, error) {
-	scanner := bufio.NewScanner(r)
-	var out lines
-	for scanner.Scan() {
-		out = append(out, bytes.Clone(scanner.Bytes()))
-	}
-	return out, scanner.Err()
-}
-
-// columns renders the three comm output columns through send, honoring
-// suppression and the GNU indentation-collapse rule.
-type columns struct {
-	send        func([]byte) bool
-	col2Prefix  []byte
-	col3Prefix  []byte
-	shouldEmit1 bool
-	shouldEmit2 bool
-	shouldEmit3 bool
-}
-
-// columnsOf builds the column renderer from the suppression flags.
-func columnsOf(send func([]byte) bool, f flags) columns {
-	isPresent1 := columnPresence(!bool(f.suppress1Enabled))
-	isPresent2 := columnPresence(!bool(f.suppress2Enabled))
-	return columns{
-		send:        send,
-		shouldEmit1: bool(isPresent1),
-		shouldEmit2: bool(isPresent2),
-		shouldEmit3: !bool(f.suppress3Enabled),
-		col2Prefix:  indent(isPresent1),
-		col3Prefix:  append(indent(isPresent1), indent(isPresent2)...),
-	}
-}
-
-// merge walks both sorted inputs, emitting each line in its column.
-func (c columns) merge(input1, input2 lines) {
-	i, j := 0, 0
-	for i < len(input1) && j < len(input2) {
-		i, j = c.step(input1, input2, i, j)
-	}
-	c.drain(input1[i:], c.shouldEmit1, nil)
-	c.drain(input2[j:], c.shouldEmit2, c.col2Prefix)
-}
-
-// step compares the lines at i and j, emits the appropriate column, and returns
-// the advanced indices.
-func (c columns) step(input1, input2 lines, i, j int) (int, int) {
-	switch cmp := bytes.Compare(input1[i], input2[j]); {
-	case cmp < 0:
-		c.put(c.shouldEmit1, nil, input1[i])
-		return i + 1, j
-	case cmp > 0:
-		c.put(c.shouldEmit2, c.col2Prefix, input2[j])
-		return i, j + 1
-	default:
-		c.put(c.shouldEmit3, c.col3Prefix, input1[i])
-		return i + 1, j + 1
-	}
-}
-
-// drain emits any remaining lines of one input under a fixed column.
-func (c columns) drain(rest lines, isEmit bool, prefix []byte) {
-	for _, line := range rest {
-		c.put(isEmit, prefix, line)
-	}
-}
-
-// put emits one prefixed line when its column is enabled.
-func (c columns) put(isEmit bool, prefix, line []byte) {
-	if isEmit {
-		c.send(append(bytes.Clone(prefix), line...))
-	}
-}
-
-// columnPresence reports whether a preceding output column is displayed, and
-// so contributes one leading tab to the indentation of the columns after it.
-type columnPresence bool
-
-// indent returns a single tab when the preceding column is present, else empty.
-func indent(isPresent columnPresence) []byte {
-	if bool(isPresent) {
-		return []byte{'\t'}
-	}
-	return nil
+	return append(tabs, line...)
 }
